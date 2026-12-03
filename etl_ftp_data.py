@@ -11,6 +11,7 @@ import yaml
 from sqlalchemy import create_engine
 from urllib.parse import quote as urlquote
 import utils
+import json
 
 SCRIPT_NAME = os.path.basename(__file__)
 LOGGING = False
@@ -120,7 +121,9 @@ def upload_meas_data(filename):
     )
 
 
-def upload_meas_data_beempao(filename, plant_name, api_push=False):
+def upload_meas_data_beempao(
+    filename, plant_name, api_push=False
+):  # FETCH BEEMPOW DATA
     df_all = pd.read_csv(filename)
     columns = [
         "plant_id",
@@ -129,9 +132,12 @@ def upload_meas_data_beempao(filename, plant_name, api_push=False):
         "wind_speed",
         "wind_direction",
         "ghi",
+        "gii",
         "humidity",
         "temperature",
         "precipitation",
+        "source",
+        "plant_raw",
     ]
     df_db = pd.DataFrame(columns=columns)
 
@@ -160,6 +166,10 @@ def upload_meas_data_beempao(filename, plant_name, api_push=False):
     )
     df_all["active_power"] = df_all["active_power"] * 1000
     df_all["plant_name"] = plant_name
+
+    df_all["source"] = "Beempow"
+    df_all["plant_raw"] = None
+
     df_all = pd.merge(df_all, df_static[["plant_name", "plant_id"]], on="plant_name")
     df_all = pd.concat([df_db, df_all])
     df_all = df_all.dropna(axis=0, how="all")
@@ -174,17 +184,12 @@ def upload_meas_data_beempao(filename, plant_name, api_push=False):
         )
 
     df_all = df_all.set_index(db_columns["meas_table"]["unique_constraint"])
-    db_con.push_meas_data(df_all)
-    db_con.logging(
-        {
-            "script": SCRIPT_NAME,
-            "log_type": "success",
-            "message": f"Measurement data pushed for {plant_name}",
-        }
-    )
+    return df_all
 
 
-def upload_meas_data_beempao_minute_log(filename, plant_name, api_push=False):
+def upload_meas_data_beempao_minute_log(
+    filename, plant_name, api_push=False
+):  # FETCH AGAR DATA
     df_all = pd.read_csv(filename, index_col=False)
     columns = [
         "plant_id",
@@ -193,13 +198,21 @@ def upload_meas_data_beempao_minute_log(filename, plant_name, api_push=False):
         "wind_speed",
         "wind_direction",
         "ghi",
+        "gii",
         "humidity",
         "temperature",
         "precipitation",
+        "source",
+        "plant_raw",
     ]
     df_db = pd.DataFrame(columns=columns)
     df_all = df_all.rename(
-        {"DateTime": "record_time", "ACTIVE POWER": "active_power", "GHI": "ghi"},
+        {
+            "DateTime": "record_time",
+            "ACTIVE POWER": "active_power",
+            "GHI": "ghi",
+            "GII": "gii",
+        },
         axis=1,
     )
     df_all["record_time"] = pd.to_datetime(
@@ -208,9 +221,40 @@ def upload_meas_data_beempao_minute_log(filename, plant_name, api_push=False):
     df_all["record_time"] = df_all["record_time"].dt.tz_localize("Asia/Kolkata")
     df_all = (
         df_all.resample("15min", on="record_time", label="right", closed="left")
-        .agg({"active_power": "mean", "ghi": "mean"})
+        .mean(numeric_only=True)
         .reset_index()
     )
+
+    def build_nested_json(row):
+        exclude = [
+            "record_time",
+            "active_power",
+            "ghi",
+            "gii",
+            "AMBIENT_TEMP",
+            "PLANT_CUF",
+            "PLANT_PR",
+        ]
+        json_data = {}
+        for col_name, value in row.items():
+            if col_name in exclude or pd.isna(value):
+                continue
+
+            # Split "WMS-1 GHI" into ["WMS-1", "GHI"]
+            parts = str(col_name).split(" ", 1)
+            if len(parts) == 2 and parts[0].startswith("WMS-"):
+                wms_unit = parts[0]
+                metric_name = parts[1]
+
+                if wms_unit not in json_data:
+                    json_data[wms_unit] = {}
+                json_data[wms_unit][metric_name] = round(value, 2)
+
+        return json.dumps(json_data) if json_data else None
+
+    df_all["plant_raw"] = df_all.apply(build_nested_json, axis=1)
+    df_all["source"] = "Agar"
+
     record_time_max = df_all["record_time"].max()
     db_con.logging(
         {
@@ -225,7 +269,8 @@ def upload_meas_data_beempao_minute_log(filename, plant_name, api_push=False):
     df_all = pd.concat([df_db, df_all])
     df_all = df_all.dropna(axis=0, how="all")
     df_all = df_all[columns]
-    cols_to_numeric = ["active_power", "ghi"]
+
+    cols_to_numeric = ["active_power", "ghi", "gii"]
     df_all[cols_to_numeric] = df_all[cols_to_numeric].apply(
         pd.to_numeric, errors="coerce"
     )
@@ -238,14 +283,7 @@ def upload_meas_data_beempao_minute_log(filename, plant_name, api_push=False):
             api_key=API_KEY,
         )
     df_all = df_all.set_index(db_columns["meas_table"]["unique_constraint"])
-    db_con.push_meas_data(df_all)
-    db_con.logging(
-        {
-            "script": SCRIPT_NAME,
-            "log_type": "success",
-            "message": f"Measurement data pushed for {plant_name}",
-        }
-    )
+    return df_all
 
 
 def download_ftp_directory(local_path, project_name, start, end):
@@ -467,89 +505,104 @@ def pull_sekura_scada_data_minute_log(
 
 
 def pull_sekura_scada_data_unif(
-    ftp_cred, project_name, local_path, start, end, skip_local=False, api_push=False
+    ftp_cred, project_names, local_path, start, end, skip_local=False, api_push=False
 ):
     FTP_HOST = ftp_cred["host"]
     FTP_USER = ftp_cred["user"]
     FTP_PASS = ftp_cred["password"]
+
     #### ADDING ONE DAY EXTRA AS FTP DATA IS UPLOADED ON DAILY BASIS
     #### WE ALSO DON'T CHECK LOCAL FILE AS
     start = start - timedelta(days=1)
     time_series = pd.date_range(start, end, freq="D").to_list()
     time_series.reverse()
+    for itime in time_series:
+        df_agar = None
+        df_beempow = None
+        PLANT_NAME = "Sekura_Agar350"
 
-    with FTP(FTP_HOST) as ftp:
-        ftp.login(user=FTP_USER, passwd=FTP_PASS)
-        for itime in time_series:
-            print(f"Connected to {FTP_HOST}")
+        print(f"\n--- Processing Data for Date: {itime.strftime('%Y-%m-%d')} ---")
+        for project_name in project_names:
+            try:
+                with FTP(FTP_HOST) as ftp:
+                    ftp.login(user=FTP_USER, passwd=FTP_PASS)
+                    print(f"Connected to {FTP_HOST} for {project_name}")
+                    db_con.logging(
+                        {
+                            "script": SCRIPT_NAME,
+                            "log_type": "info",
+                            "message": f"FTP server connected for {project_name}",
+                        }
+                    )
+
+                    if project_name == "Agar":
+                        filename = itime.strftime("%d-%m-%Y.csv")
+                    if project_name == "Beempow":
+                        filename = PLANT_NAME + "_" + itime.strftime("%Y%m%d.csv")
+
+                    local_dir = os.path.join(local_path, project_name, PLANT_NAME)
+                    if not os.path.exists(local_dir):
+                        os.makedirs(local_dir)
+                    local_filename = os.path.join(local_dir, filename)
+
+                    if os.path.exists(local_filename):
+                        print(f"Exist {filename}...")
+                        if skip_local:
+                            print("Skipping...")
+                            # continue
+
+                    remote_path_date = f"/FTP/{project_name}"
+                    ftp.cwd(remote_path_date)
+                    file_list_ftp = ftp.nlst()
+                    print(f"Processing {filename}...")
+
+                    if filename in file_list_ftp:
+                        print(f"Found {filename} on FTP server.")
+                        print(f"Downloading {filename}...")
+                        with open(local_filename, "wb") as f:
+                            ftp.retrbinary(f"RETR {filename}", f.write)
+
+                        if project_name == "Agar":
+                            df_agar = upload_meas_data_beempao_minute_log(
+                                local_filename, PLANT_NAME, api_push=api_push
+                            )
+                        if project_name == "Beempow":
+                            df_beempow = upload_meas_data_beempao(
+                                local_filename, PLANT_NAME, api_push=api_push
+                            )
+                    else:
+                        print(f"Not Found {filename} on FTP server.")
+            except Exception as e:
+                e = traceback.format_exc()
+                print(f"An error occurred: {e}")
+
+        df_final = None
+
+        # Merge logic: .combine_first() prioritizes df_agar.
+        # If a row/column exists in Agar, it keeps it. If it's NaN or missing, it takes Beempow's data.
+        if df_agar is not None and df_beempow is not None:
+            df_final = df_agar.combine_first(df_beempow)
+        elif df_agar is not None:
+            df_final = df_agar
+        elif df_beempow is not None:
+            df_final = df_beempow
+
+        # Final database push
+        if df_final is not None and not df_final.empty:
+            df_final["plant_raw"] = df_final["plant_raw"].apply(
+                lambda v: json.loads(v) if isinstance(v, str) else v
+            )
+            df_final.to_csv("test.csv")
+            db_con.push_meas_data(df_final)
             db_con.logging(
                 {
                     "script": SCRIPT_NAME,
-                    "log_type": "info",
-                    "message": f"FTP server connected for {project_name}",
+                    "log_type": "success",
+                    "message": f"Combined measurement data pushed for {PLANT_NAME}",
                 }
             )
-            PLANT_NAME = "Sekura_Agar350"
-            try:
-                filename = itime.strftime("%d-%m-%Y.csv")
-                local_dir = os.path.join(local_path, project_name, PLANT_NAME)
-                if not os.path.exists(local_dir):
-                    os.makedirs(local_dir)
-                local_filename = os.path.join(local_dir, filename)
-
-                if os.path.exists(local_filename):
-                    print(f"Exist {filename}...")
-                    if skip_local:
-                        print("Skipping...")
-                        # continue
-
-                remote_path_date = f"/FTP/{project_name}"
-                ftp.cwd(remote_path_date)
-                file_list_ftp = ftp.nlst()
-                print(f"Processing {filename}...")
-                if filename in file_list_ftp:
-                    print(f"Found {filename} on FTP server.")
-                    print(f"Downloading {filename}...")
-                    with open(local_filename, "wb") as f:
-                        ftp.retrbinary(f"RETR {filename}", f.write)
-                        local_filename = os.path.join(local_dir, filename)
-
-                    upload_meas_data_beempao_minute_log(
-                        local_filename, PLANT_NAME, api_push=api_push
-                    )
-                else:
-                    print(f"Not Found {filename} on FTP server.")
-            except Exception as e:
-                e = traceback.format_exc()
-                print(f"An error occurred: {e}")
-
-            try:
-                filename = PLANT_NAME + "_" + itime.strftime("%Y%m%d.csv")
-                local_dir = os.path.join(local_path, project_name, PLANT_NAME)
-                if not os.path.exists(local_dir):
-                    os.makedirs(local_dir)
-                local_filename = os.path.join(local_dir, filename)
-
-                if os.path.exists(local_filename):
-                    print(f"Exist {filename}...")
-
-                remote_path_date = f"/FTP/{project_name}"
-                ftp.cwd(remote_path_date)
-                file_list_ftp = ftp.nlst()
-                print(f"Processing {filename}...")
-                if filename in file_list_ftp:
-                    print(f"Found {filename} on FTP server.")
-                    print(f"Downloading {filename}...")
-                    with open(local_filename, "wb") as f:
-                        ftp.retrbinary(f"RETR {filename}", f.write)
-                    upload_meas_data_beempao(
-                        local_filename, PLANT_NAME, api_push=api_push
-                    )
-                else:
-                    print(f"Not Found {filename} on FTP server.")
-            except Exception as e:
-                e = traceback.format_exc()
-                print(f"An error occurred: {e}")
+        else:
+            print(f"No valid data to push for {PLANT_NAME}")
 
 
 if __name__ == "__main__":
@@ -558,33 +611,15 @@ if __name__ == "__main__":
         LOCAL_DEST, project_name="Vayu", start=start_time, end=end_time
     )
     print("Data for Vayu pushed")
-    # print("Pushing data for Sekura from Agar")
-    # pull_sekura_scada_data_minute_log(
-    #     ftp_cred=config["sekura_scada_ftp_cred"],
-    #     project_name="Agar",
-    #     local_path=LOCAL_DEST,
-    #     start=start_time,
-    #     end=end_time,
-    # )
-    # print("Data for Sekura from Agar pushed")
-    # print("Pushing data for Sekura from Beempow")
-    # pull_sekura_scada_data(
-    #     ftp_cred=config["sekura_scada_ftp_cred"],
-    #     project_name="Beempow",
-    #     local_path=LOCAL_DEST,
-    #     start=start_time,
-    #     end=end_time,
-    # )
-    # print("Data for Sekura from Beempow pushed")
     print("Pushing data for Sekura")
     pull_sekura_scada_data_unif(
-        ftp_cred=config["sekura_scada_ftp_cred"],
-        project_name="Beempow",
-        local_path=LOCAL_DEST,
-        start=start_time,
-        end=end_time,
-        api_push=API_PUSH,
-    )
+            ftp_cred=config["sekura_scada_ftp_cred"],
+            project_names=["Agar", "Beempow"],
+            local_path=LOCAL_DEST,
+            start=start_time,
+            end=end_time,
+            api_push=API_PUSH,
+        )
     print("Data for Sekura from Beempow pushed")
 
     if LOGGING:
